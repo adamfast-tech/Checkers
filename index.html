@@ -193,8 +193,8 @@
   <div class="home-logo">Jeu de<br><span>Dames</span></div>
   <p class="home-sub">Stratégie &amp; maîtrise</p>
   <div class="btn-group">
-    <button class="btn" onclick="startSolo()">🤖 &nbsp;Jouer Solo (vs IA)</button>
-    <button class="btn secondary" onclick="startDuo()">👥 &nbsp;Jouer Duo (local)</button>
+    <button class="btn" onclick="SFX.click();startSolo()">🤖 &nbsp;Jouer Solo (vs IA)</button>
+    <button class="btn secondary" onclick="SFX.click();startDuo()">👥 &nbsp;Jouer Duo (local)</button>
     <button class="btn ghost" onclick="showScreen('theme-screen')">🎨 &nbsp;Thèmes</button>
   </div>
 </div>
@@ -234,6 +234,7 @@
   <div class="game-header">
     <button class="btn-icon" onclick="confirmQuit()">🏠</button>
     <h2 id="game-mode-label">Solo</h2>
+    <button class="btn-icon" id="sound-btn" onclick="toggleSound()" style="font-size:1.3rem;">🔊</button>
     <button class="btn-icon" onclick="resetGame()">↺</button>
   </div>
   <div class="status-bar" id="status-bar">Tour du Joueur 1</div>
@@ -602,10 +603,12 @@ function executeMove(move,callback){
 
   clearHighlights();
   updatePieceGlow();
+  SFX.move();
 
   // Animate piece sliding
   movePieceEl(fr,fc,tr,tc,()=>{
     // Remove captures with burst
+    if(move.captures.length>0) SFX.capture();
     for(const[cr,cc]of move.captures) removePieceEl(cr,cc,true);
 
     // Apply to board state after brief pause (burst visible)
@@ -613,7 +616,7 @@ function executeMove(move,callback){
       board=applyMoveToBoard(board,move);
 
       // Promote DOM element if needed
-      if(willPromote) promotePieceEl(tr,tc);
+      if(willPromote){ promotePieceEl(tr,tc); setTimeout(()=>SFX.promote(),150); }
 
       // Check win
       const p1moves=getAllMoves(board,1).length;
@@ -661,6 +664,7 @@ function handleCellClick(r,c){
     let pm=getMovesFor(board,r,c);
     if(mustCapture.length>0) pm=pm.filter(m=>m.captures.length>0);
     validMoves=pm;
+    SFX.select();
     clearHighlights();
     highlightSelected(r,c);
     highlightMoves(validMoves);
@@ -669,6 +673,7 @@ function handleCellClick(r,c){
   }
 
   selectedCell=null;validMoves=[];
+  if(selectedCell!==null) SFX.invalid();
   clearHighlights();updatePieceGlow();
 }
 
@@ -735,10 +740,253 @@ function aiMove(){
   },80);
 }
 
+
+// ============================================================
+// SOUND ENGINE — Physical wood impact synthesis
+// Technique: filtered noise burst + compressor + low-pitched sine body
+// Based on physical modelling of hard surface percussion
+// ============================================================
+let audioCtx = null;
+let soundEnabled = true;
+
+function getCtx() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+// Master compressor to glue everything and prevent clipping
+function getMaster(ctx) {
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -18;
+  comp.knee.value = 6;
+  comp.ratio.value = 4;
+  comp.attack.value = 0.002;
+  comp.release.value = 0.1;
+  comp.connect(ctx.destination);
+  return comp;
+}
+
+/**
+ * woodHit — the core physical model for a wooden piece on a board
+ * Layers:
+ *  1. Noise burst → lowpass filter (body resonance) → quick decay  (the "knock" transient)
+ *  2. Sine body tone → very short decay  (the wood resonance pitch)
+ *  3. Tiny highpass noise click  (the attack click of the impact)
+ */
+function woodHit({ freq = 220, gain = 0.55, duration = 0.18, tone = 0.3, brightness = 800 } = {}) {
+  if (!soundEnabled) return;
+  try {
+    const ctx = getCtx();
+    const master = getMaster(ctx);
+    const now = ctx.currentTime;
+
+    // --- 1. Noise burst (the thud body) ---
+    const bufLen = Math.ceil(ctx.sampleRate * duration);
+    const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < bufLen; i++) data[i] = Math.random() * 2 - 1;
+
+    const noise = ctx.createBufferSource();
+    noise.buffer = buf;
+
+    // Lowpass: lets through the warm low-mid "thud", cuts harsh highs
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(brightness, now);
+    lp.frequency.exponentialRampToValueAtTime(80, now + duration);
+    lp.Q.value = 0.8;
+
+    const noiseGain = ctx.createGain();
+    noiseGain.gain.setValueAtTime(gain, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+    noise.connect(lp);
+    lp.connect(noiseGain);
+    noiseGain.connect(master);
+    noise.start(now);
+    noise.stop(now + duration + 0.01);
+
+    // --- 2. Sine body tone (wood resonance pitch) ---
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, now);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.6, now + duration * 0.8);
+
+    const oscGain = ctx.createGain();
+    oscGain.gain.setValueAtTime(tone * gain, now);
+    oscGain.gain.exponentialRampToValueAtTime(0.001, now + duration * 0.7);
+
+    osc.connect(oscGain);
+    oscGain.connect(master);
+    osc.start(now);
+    osc.stop(now + duration + 0.01);
+
+    // --- 3. Short high click (attack transient — the "tap" sharpness) ---
+    const clickBuf = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * 0.008), ctx.sampleRate);
+    const cd = clickBuf.getChannelData(0);
+    for (let i = 0; i < cd.length; i++) cd[i] = (Math.random() * 2 - 1) * (1 - i / cd.length);
+    const click = ctx.createBufferSource();
+    click.buffer = clickBuf;
+    const clickGain = ctx.createGain();
+    clickGain.gain.value = gain * 0.4;
+    click.connect(clickGain);
+    clickGain.connect(master);
+    click.start(now);
+
+  } catch(e) {}
+}
+
+// Soft chime for UI / melody notes
+function chime(freq, vol = 0.18, dur = 0.3) {
+  if (!soundEnabled) return;
+  try {
+    const ctx = getCtx();
+    const master = getMaster(ctx);
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0, now);
+    g.gain.linearRampToValueAtTime(vol, now + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    osc.connect(g); g.connect(master);
+    osc.start(now); osc.stop(now + dur + 0.02);
+  } catch(e) {}
+}
+
+// ---- SFX presets ----
+const SFX = {
+  // Light pick-up tap — soft, short
+  select() {
+    woodHit({ freq: 380, gain: 0.28, duration: 0.09, tone: 0.2, brightness: 1200 });
+  },
+  // Slide + place: friction noise sweep then wood clack on landing
+  move() {
+    SFX.slide(0.26); // sliding friction
+    setTimeout(() => woodHit({ freq: 240, gain: 0.42, duration: 0.14, tone: 0.3, brightness: 650 }), 240); // landing clack
+  },
+  // Capture — heavier, lower, more impact
+  capture() {
+    woodHit({ freq: 160, gain: 0.7, duration: 0.22, tone: 0.5, brightness: 500 });
+    // Second lighter hit after 80ms (piece removed feel)
+    setTimeout(() => woodHit({ freq: 300, gain: 0.3, duration: 0.1, tone: 0.15, brightness: 900 }), 80);
+  },
+  // Promotion — 4 ascending soft chimes, delicate
+  promote() {
+    [[523,0],[659,100],[784,200],[1047,320]].forEach(([f,t]) =>
+      setTimeout(() => chime(f, 0.18, 0.35), t)
+    );
+  },
+  // Victory — warm ascending melody
+  win() {
+    [[440,0],[494,130],[523,260],[659,400],[784,550]].forEach(([f,t]) =>
+      setTimeout(() => chime(f, 0.2, 0.3), t)
+    );
+  },
+  // Defeat — soft descending, not dramatic
+  lose() {
+    [[330,0],[294,160],[262,320],[220,500]].forEach(([f,t]) =>
+      setTimeout(() => chime(f, 0.15, 0.38), t)
+    );
+  },
+  // UI tap — barely perceptible
+  click() {
+    woodHit({ freq: 500, gain: 0.18, duration: 0.06, tone: 0.1, brightness: 1500 });
+  },
+  // Invalid move — dull muted thud, no resonance
+  invalid() {
+    woodHit({ freq: 120, gain: 0.25, duration: 0.1, tone: 0.05, brightness: 250 });
+  },
+
+  /**
+   * slide(duration) — friction/scrape noise simulating piece gliding on wood or felt
+   * Technique:
+   *  - White noise → bandpass filter sweeping from mid to low (piece decelerating)
+   *  - Amplitude envelope: fast attack, sustain, quick tail-off
+   *  - Light highpass layer for the "surface texture" hiss
+   */
+  slide(duration = 0.28) {
+    if (!soundEnabled) return;
+    try {
+      const ctx = getCtx();
+      const master = getMaster(ctx);
+      const now = ctx.currentTime;
+      const d = Math.max(0.12, duration);
+
+      // --- Main friction layer: bandpass sweep ---
+      const bufLen = Math.ceil(ctx.sampleRate * d);
+      const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < bufLen; i++) data[i] = Math.random() * 2 - 1;
+
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+
+      // Bandpass sweeps from bright (start of slide) to warm/dark (deceleration)
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1800, now);
+      bp.frequency.exponentialRampToValueAtTime(320, now + d * 0.85);
+      bp.Q.setValueAtTime(1.2, now);
+      bp.Q.linearRampToValueAtTime(2.5, now + d);
+
+      const g1 = ctx.createGain();
+      g1.gain.setValueAtTime(0, now);
+      g1.gain.linearRampToValueAtTime(0.025, now + 0.018); // fast attack
+      g1.gain.setValueAtTime(0.02, now + d * 0.6);        // sustain
+      g1.gain.exponentialRampToValueAtTime(0.001, now + d); // fade out before landing
+
+      src.connect(bp); bp.connect(g1); g1.connect(master);
+      src.start(now); src.stop(now + d + 0.02);
+
+      // --- Surface texture layer: highpass hiss (felt/wood grain) ---
+      const bufLen2 = Math.ceil(ctx.sampleRate * d);
+      const buf2 = ctx.createBuffer(1, bufLen2, ctx.sampleRate);
+      const data2 = buf2.getChannelData(0);
+      for (let i = 0; i < bufLen2; i++) data2[i] = Math.random() * 2 - 1;
+
+      const src2 = ctx.createBufferSource();
+      src2.buffer = buf2;
+
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.setValueAtTime(3500, now);
+      hp.frequency.exponentialRampToValueAtTime(1200, now + d);
+      hp.Q.value = 0.5;
+
+      const g2 = ctx.createGain();
+      g2.gain.setValueAtTime(0, now);
+      g2.gain.linearRampToValueAtTime(0.006, now + 0.02);
+      g2.gain.setValueAtTime(0.005, now + d * 0.5);
+      g2.gain.exponentialRampToValueAtTime(0.001, now + d * 0.9);
+
+      src2.connect(hp); hp.connect(g2); g2.connect(master);
+      src2.start(now); src2.stop(now + d + 0.02);
+
+    } catch(e) {}
+  }
+};
+
+function toggleSound() {
+  soundEnabled = !soundEnabled;
+  localStorage.setItem('checkers-sound', soundEnabled ? '1' : '0');
+  const btn = document.getElementById('sound-btn');
+  if (btn) btn.textContent = soundEnabled ? '🔊' : '🔇';
+}
+
+// Load saved preference
+soundEnabled = localStorage.getItem('checkers-sound') !== '0';
+document.addEventListener('DOMContentLoaded',()=>{ const b=document.getElementById('sound-btn'); if(b) b.textContent=soundEnabled?'🔊':'🔇'; });
+
 // ============================================================
 // WIN / MODAL
 // ============================================================
 function showWin(winner){
+  setTimeout(()=>{ if(winner===1) SFX.win(); else SFX.lose(); }, 300);
   const n={1:'Joueur 1',2:gameMode==='solo'?"L'IA":'Joueur 2'};
   document.getElementById('win-title').textContent=winner===1?'🏆 Victoire !':(gameMode==='solo'?'🤖 L\'IA gagne !':'🏆 Victoire !');
   document.getElementById('win-msg').textContent=`${n[winner]} remporte la partie !`;
